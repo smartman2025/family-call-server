@@ -1,40 +1,60 @@
 /**
- * Call App — Signaling Server (v1)
+ * Call App — Signaling Server (v2)
  * =================================
  * Free, open-source WebRTC signaling (the same approach Google Meet uses):
  * this server only forwards SDP offers/answers and ICE candidates between
  * peers. It NEVER sees or relays audio/video — media flows peer-to-peer
  * (DTLS-SRTP encrypted) once the handshake is done.
  *
+ * v2 fixes (2026-12-07 — Mohamed's real two-phone test failed):
+ *   1. PHONE NORMALIZATION (the root cause). v1 matched phone numbers by
+ *      exact string equality, so "+96895272966" (registration) never
+ *      matched "96895272966" / "95272966" (contact entry) and an invite
+ *      to "1000742990" never matched a user registered as "01000742990".
+ *      Result: contacts showed "غير متصل" and invites vanished silently
+ *      into the offline queue — no ringing at all.
+ *      Now every id is normalized on register AND on every lookup/routing
+ *      decision (see normalizePhone / phonesMatch below).
+ *   2. `lookup-user`: the app adds contacts by phone number ALONE — it
+ *      asks the server for the registered name for a number and adds the
+ *      contact with that name automatically.
+ *   3. `GET /version.json` for the in-app update check.
+ *
+ * Normalization rule (shared with the web client, documented in
+ * DIAGNOSIS.md):
+ *   - strip every non-digit; a leading "00" is dropped ("00" = "+").
+ *   - canonical form = digits only, e.g. "+96895272966" -> "96895272966",
+ *     "0096895272966" -> "96895272966", "01000742990" -> "01000742990".
+ *   - two numbers match when: canonical forms are equal, OR after
+ *     dropping one trunk "0" from a number that starts with 0 they are
+ *     equal ("01000742990" -> "1000742990" == tail of "201000742990"),
+ *     OR one is a suffix of the other with the shorter side >= 8 digits
+ *     ("95272966" is the tail of "96895272966").
+ *   - suffix matching only ever picks a UNIQUE candidate; ambiguous
+ *     matches are treated as "not found".
+ *
  * Protocol (JSON over WebSocket):
  *   Client -> Server:
- *     { type: "register", name: "Mohamed", id: "9689..." }   // join with a display name + phone-style id
- *     { type: "list-users" }                                 // ask for online contacts
- *     { type: "call-invite", callId, to, kind: "audio"|"video", from, fromName }
- *     { type: "call-accept", callId, to, from }               // callee accepts
- *     { type: "call-decline", callId, to, from, reason? }
- *     { type: "call-end", callId, to, from }
- *     { type: "offer", callId, to, from, sdp }               // WebRTC SDP offer
- *     { type: "answer", callId, to, from, sdp }
- *     { type: "ice", callId, to, from, candidate }
+ *     { type: "register", name, id }                    // id = phone number
+ *     { type: "list-users" }
+ *     { type: "lookup-user", phone }                    // -> lookup-result
+ *     { type: "call-invite", callId, to, kind, fromName }
+ *     { type: "call-accept" | "call-decline" | "call-end", callId, to, from }
+ *     { type: "peer-join", callId, to, fromName }
+ *     { type: "offer" | "answer" | "ice", callId, to, sdp/candidate }
  *   Server -> Client:
- *     { type: "registered", id, name, online: [...] }
- *     { type: "users", users: [{id, name}] }                  // online contacts (BOTIM-style list)
+ *     { type: "registered", id, name, online: [...] }   // id = canonical
+ *     { type: "users", users: [{id, name}] }
  *     { type: "user-joined" | "user-left", user }
- *     { type: "call-invite", ... }  (forwarded to callee)
- *     { type: "call-accept" | "call-decline" | "call-end", ... }
- *     { type: "offer" | "answer" | "ice", ... }               // forwarded to the target peer
+ *     { type: "lookup-result", phone, found, id?, name?, online? }
+ *     { type: "invite-queued", callId, to }             // target offline
+ *     { type: "call-invite" | "call-accept" | ... }      // forwarded
  *     { type: "error", message }
  *
- * Group calls (v1): mesh. The caller invites several contacts to the same
- * callId; every participant opens a peer connection to every other
- * participant. Works well for 2–6 people. For larger groups the upgrade
- * path is an SFU (e.g. LiveKit or mediasoup) — see README.
- *
  * Run:  npm install && node server.js        (PORT env var, default 3000)
- * Free hosting: Render free tier, Railway, Fly.io, or any always-on machine.
- * The server also serves the web client from ../web so one deployment is
- * enough for a quick test: open http://localhost:3000
+ * Deploy: Render free tier from the GitHub repo smartman2025/family-call-server
+ * (auto-deploy on push). This file lives at the REPO ROOT; the web client
+ * is served from ./web (or ../web when run from the local server/ folder).
  */
 
 const http = require('http');
@@ -43,7 +63,33 @@ const path = require('path');
 const WebSocket = require('ws');
 
 const PORT = Number(process.env.PORT || 3000);
-const WEB_DIR = path.join(__dirname,'web');
+// Repo layout: server.js at root, web/ next to it. Local dev layout:
+// server.js inside server/, web/ one level up.
+const WEB_DIR = fs.existsSync(path.join(__dirname, 'web'))
+  ? path.join(__dirname, 'web')
+  : path.join(__dirname, '..', 'web');
+// version.json lives next to server.js in the repo (repo root).
+const VERSION_FILE = path.join(__dirname, 'version.json');
+
+// ---- phone normalization (MUST match the web client's copy) ----
+function normalizePhone(raw) {
+  let d = String(raw || '').replace(/\D/g, '');
+  if (d.startsWith('00')) d = d.slice(2);
+  return d;
+}
+function trunkStripped(d) {
+  return (d.startsWith('0') && d.length > 9) ? d.slice(1) : d;
+}
+function phonesMatch(a, b) {
+  const na = normalizePhone(a), nb = normalizePhone(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const ta = trunkStripped(na), tb = trunkStripped(nb);
+  if (ta === tb) return true;
+  const short = ta.length <= tb.length ? ta : tb;
+  const long = ta.length <= tb.length ? tb : ta;
+  return short.length >= 8 && long.endsWith(short);
+}
 
 // ---- tiny static file server for the web client (no build step) ----
 const MIME = {
@@ -57,6 +103,18 @@ const MIME = {
 
 const httpServer = http.createServer((req, res) => {
   const urlPath = decodeURIComponent(req.url.split('?')[0]);
+  // In-app update check: serve version.json from the repo root.
+  if (urlPath === '/version.json') {
+    fs.readFile(VERSION_FILE, (err, data) => {
+      if (err) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ versionCode: 1, versionName: '1.0', apkUrl: 'https://github.com/smartman2025/family-call-server/raw/main/family-call-app-v1.apk' }));
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(data);
+    });
+    return;
+  }
   let filePath = path.join(WEB_DIR, urlPath === '/' ? 'index.html' : urlPath);
   // Safety: never escape the web directory.
   if (!filePath.startsWith(WEB_DIR)) { res.writeHead(403); return res.end('Forbidden'); }
@@ -70,16 +128,26 @@ const httpServer = http.createServer((req, res) => {
 // ---- WebSocket signaling ----
 const wss = new WebSocket.Server({ server: httpServer });
 
-// id -> { ws, name, id }
+// canonical id -> { ws, id (canonical), displayId (as typed), name }
 const users = new Map();
 
 // Pending call invites for users who are offline when the call is placed.
 // Delivered when they register again — this is what lets a call accepted
 // on the lock screen (native UI) reach the web client after it restarts.
-const pendingInvites = new Map(); // targetId -> [msg, ...]
+const pendingInvites = new Map(); // canonical targetId -> [msg, ...]
 
 function send(ws, obj) {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
+// Find a registered user by ANY format of their number: exact canonical
+// match first, then a UNIQUE suffix match. Ambiguous -> null.
+function findUser(raw) {
+  const canon = normalizePhone(raw);
+  if (!canon) return null;
+  if (users.has(canon)) return users.get(canon);
+  const cands = [...users.values()].filter(u => phonesMatch(u.id, canon));
+  return cands.length === 1 ? cands[0] : null;
 }
 
 function broadcastUsers() {
@@ -96,9 +164,9 @@ wss.on('connection', (ws) => {
 
     switch (msg.type) {
       case 'register': {
-        // id: phone-style identifier chosen by the user (e.g. their number);
-        // name: display name shown to contacts.
-        const id = String(msg.id || '').trim();
+        // id: phone number in ANY format; stored canonical so every
+        // spelling of the same number reaches the same user.
+        const id = normalizePhone(msg.id);
         const name = String(msg.name || '').trim() || id;
         if (!id) return send(ws, { type: 'error', message: 'register needs an id' });
         if (users.has(id) && users.get(id).ws !== ws) {
@@ -120,13 +188,28 @@ wss.on('connection', (ws) => {
       case 'list-users':
         send(ws, { type: 'users', users: [...users.values()].map(u => ({ id: u.id, name: u.name })) });
         break;
+      case 'lookup-user': {
+        // Add-contact by phone number alone: return the registered name.
+        const q = normalizePhone(msg.phone);
+        const u = findUser(msg.phone);
+        send(ws, {
+          type: 'lookup-result',
+          phone: q,
+          found: !!u,
+          id: u ? u.id : undefined,
+          name: u ? u.name : undefined,
+          online: !!u,
+        });
+        break;
+      }
       case 'call-invite': {
         // Queue the invite if the target is offline — delivered on register.
-        const target = users.get(String(msg.to || ''));
+        const target = findUser(msg.to);
         if (!target) {
-          const list = pendingInvites.get(String(msg.to)) || [];
+          const key = normalizePhone(msg.to);
+          const list = pendingInvites.get(key) || [];
           list.push({ ...msg, from: myId || msg.from });
-          pendingInvites.set(String(msg.to), list.slice(-5)); // keep last 5
+          pendingInvites.set(key, list.slice(-5)); // keep last 5
           return send(ws, { type: 'invite-queued', callId: msg.callId, to: msg.to });
         }
         send(target.ws, { ...msg, from: myId || msg.from });
@@ -140,7 +223,7 @@ wss.on('connection', (ws) => {
       case 'answer':
       case 'ice': {
         // Forward to the target peer, untouched (SDP/ICE are opaque here).
-        const target = users.get(String(msg.to || ''));
+        const target = findUser(msg.to);
         if (!target) return send(ws, { type: 'error', message: `User ${msg.to} is offline` });
         send(target.ws, { ...msg, from: myId || msg.from });
         break;
