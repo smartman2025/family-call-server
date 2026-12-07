@@ -1,0 +1,15 @@
+# Render Blueprint — one-click deploy of the Call App signaling server.
+# In Render: New → Blueprint → connect the repo containing server/ → Apply.
+# Free tier: no card. Render sets PORT automatically; server.js reads it.
+services:
+  - type: web
+    name: callapp-signaling
+    env: node
+    plan: free
+    rootDir: server
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /
+    envVars:
+      - key: NODE_ENV
+        value: production

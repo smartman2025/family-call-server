@@ -1,0 +1,1 @@
+{"dependencies":{"ws":"^8.18.0"},"description":"Free, open-source WebRTC signaling server for the Call App (Meet tech + BOTIM direct-call UX). Exchanges SDP/ICE only — never media.","engines":{"node":">=18"},"license":"MIT","main":"server.js","name":"call-app-signaling","scripts":{"start":"node server.js"},"version":"1.0.0"}
