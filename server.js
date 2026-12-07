@@ -1,24 +1,34 @@
 /**
- * Call App — Signaling Server (v2)
+ * Call App — Signaling Server (v3)
  * =================================
  * Free, open-source WebRTC signaling (the same approach Google Meet uses):
  * this server only forwards SDP offers/answers and ICE candidates between
  * peers. It NEVER sees or relays audio/video — media flows peer-to-peer
  * (DTLS-SRTP encrypted) once the handshake is done.
  *
- * v2 fixes (2026-12-07 — Mohamed's real two-phone test failed):
- *   1. PHONE NORMALIZATION (the root cause). v1 matched phone numbers by
- *      exact string equality, so "+96895272966" (registration) never
- *      matched "96895272966" / "95272966" (contact entry) and an invite
- *      to "1000742990" never matched a user registered as "01000742990".
- *      Result: contacts showed "غير متصل" and invites vanished silently
- *      into the offline queue — no ringing at all.
- *      Now every id is normalized on register AND on every lookup/routing
- *      decision (see normalizePhone / phonesMatch below).
- *   2. `lookup-user`: the app adds contacts by phone number ALONE — it
- *      asks the server for the registered name for a number and adds the
- *      contact with that name automatically.
- *   3. `GET /version.json` for the in-app update check.
+ * v3 changes (2026-12-07 — Messenger-style UI, v1.2):
+ *   1. `chat-message`: text-message relay between family contacts.
+ *      { type:"chat-message", to, text, msgId, ts, fromName }
+ *      Delivered live when the target is online; stored (last 50 per
+ *      target) and delivered on register when offline — same pattern as
+ *      the pending call invites. Sender gets `chat-queued` when the
+ *      target is offline, `chat-sent` when it was delivered live.
+ *   2. LAST SEEN: the server tracks every user's last-seen timestamp
+ *      (updated on register, on every message, on heartbeat, and on
+ *      disconnect). The `users` list and `lookup-result` carry
+ *      `lastSeen` (epoch ms) so the app can show "متصل الآن" or
+ *      "آخر ظهور منذ …".
+ *   3. FCM WAKE-UP (calls with the phone locked / app not open):
+ *      the app sends { type:"register-token", token } (its Firebase
+ *      device token). When a call invite arrives for an OFFLINE user
+ *      who has a token, the server sends a Firebase data push
+ *      (HTTP v1 API) that wakes the phone and shows the full-screen
+ *      incoming-call UI. The Firebase service-account key comes from
+ *      the env var FCM_SERVICE_ACCOUNT_JSON (or the file named by
+ *      FCM_SERVICE_ACCOUNT_FILE) — NEVER committed to the repo.
+ *      Without it, FCM is skipped silently and only the WS path works.
+ *   4. Everything from v2 kept: phone normalization, `lookup-user`,
+ *      `GET /version.json`, offline invite queue.
  *
  * Normalization rule (shared with the web client, documented in
  * DIAGNOSIS.md):
@@ -38,6 +48,8 @@
  *     { type: "register", name, id }                    // id = phone number
  *     { type: "list-users" }
  *     { type: "lookup-user", phone }                    // -> lookup-result
+ *     { type: "chat-message", to, text, msgId, ts, fromName }
+ *            -> forwarded as chat-message; sender gets chat-sent / chat-queued
  *     { type: "call-invite", callId, to, kind, fromName }
  *     { type: "call-accept" | "call-decline" | "call-end", callId, to, from }
  *     { type: "peer-join", callId, to, fromName }
@@ -47,6 +59,8 @@
  *     { type: "users", users: [{id, name}] }
  *     { type: "user-joined" | "user-left", user }
  *     { type: "lookup-result", phone, found, id?, name?, online? }
+ *     { type: "chat-message", from, fromName, text, msgId, ts }
+ *     { type: "chat-sent" | "chat-queued", msgId, to }
  *     { type: "invite-queued", callId, to }             // target offline
  *     { type: "call-invite" | "call-accept" | ... }      // forwarded
  *     { type: "error", message }
@@ -58,6 +72,8 @@
  */
 
 const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const WebSocket = require('ws');
@@ -70,6 +86,100 @@ const WEB_DIR = fs.existsSync(path.join(__dirname, 'web'))
   : path.join(__dirname, '..', 'web');
 // version.json lives next to server.js in the repo (repo root).
 const VERSION_FILE = path.join(__dirname, 'version.json');
+
+// ---- FCM push (wake a locked phone / closed app for an incoming call) ----
+// Service-account key from env (NEVER committed):
+//   FCM_SERVICE_ACCOUNT_JSON = the whole JSON key as a string, or
+//   FCM_SERVICE_ACCOUNT_FILE = path to the JSON key file.
+// Without it, FCM is skipped silently (WS-only calling still works).
+let fcmServiceAccount = null;
+try {
+  if (process.env.FCM_SERVICE_ACCOUNT_JSON) fcmServiceAccount = JSON.parse(process.env.FCM_SERVICE_ACCOUNT_JSON);
+  else if (process.env.FCM_SERVICE_ACCOUNT_FILE) fcmServiceAccount = JSON.parse(fs.readFileSync(process.env.FCM_SERVICE_ACCOUNT_FILE, 'utf8'));
+} catch (e) { console.log('[fcm] service account not usable:', e.message); }
+if (fcmServiceAccount) console.log('[fcm] service account loaded for project', fcmServiceAccount.project_id);
+
+let fcmAccessToken = null, fcmAccessTokenExp = 0;
+function fcmGetAccessToken() {
+  return new Promise((resolve, reject) => {
+    if (!fcmServiceAccount) return reject(new Error('no service account'));
+    if (fcmAccessToken && Date.now() < fcmAccessTokenExp - 60000) return resolve(fcmAccessToken);
+    const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+    const now = Math.floor(Date.now() / 1000);
+    const claims = {
+      iss: fcmServiceAccount.client_email,
+      scope: 'https://www.googleapis.com/auth/firebase.messaging',
+      aud: 'https://oauth2.googleapis.com/token',
+      iat: now, exp: now + 3600,
+    };
+    const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
+    const toSign = `${header}.${payload}`;
+    const sign = crypto.createSign('RSA-SHA256');
+    sign.update(toSign);
+    const sig = sign.sign(fcmServiceAccount.private_key, 'base64url');
+    const jwt = `${toSign}.${sig}`;
+    const body = `grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=${encodeURIComponent(jwt)}`;
+    const req = https.request({
+      hostname: 'oauth2.googleapis.com', path: '/token', method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(body) },
+    }, (res) => {
+      let data = '';
+      res.on('data', c => data += c);
+      res.on('end', () => {
+        try {
+          const j = JSON.parse(data);
+          if (!j.access_token) return reject(new Error('token exchange failed: ' + data.slice(0, 200)));
+          fcmAccessToken = j.access_token;
+          fcmAccessTokenExp = Date.now() + (j.expires_in || 3600) * 1000;
+          resolve(fcmAccessToken);
+        } catch (e) { reject(e); }
+      });
+    });
+    req.on('error', reject);
+    req.write(body);
+    req.end();
+  });
+}
+
+// Send a data-only FCM push to one device token. Data-only (no
+// notification payload) so the app itself decides how to wake: the
+// Android CallMessagingService opens the full-screen incoming-call UI.
+async function sendFcmPush(token, data) {
+  if (!fcmServiceAccount || !token) return false;
+  try {
+    const access = await fcmGetAccessToken();
+    const body = JSON.stringify({
+      message: {
+        token,
+        data: Object.fromEntries(Object.entries(data).map(([k, v]) => [k, String(v)])),
+        android: { priority: 'HIGH' },
+      },
+    });
+    const res = await new Promise((resolve, reject) => {
+      const req = https.request({
+        hostname: 'fcm.googleapis.com',
+        path: `/v1/projects/${fcmServiceAccount.project_id}/messages:send`,
+        method: 'POST',
+        headers: {
+          'Authorization': 'Bearer ' + access,
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(body),
+        },
+      }, (r) => {
+        let d = ''; r.on('data', c => d += c);
+        r.on('end', () => resolve({ status: r.statusCode, body: d }));
+      });
+      req.on('error', reject);
+      req.write(body);
+      req.end();
+    });
+    console.log('[fcm] push ->', res.status, res.body.slice(0, 200));
+    return res.status === 200;
+  } catch (e) {
+    console.log('[fcm] push failed:', e.message);
+    return false;
+  }
+}
 
 // ---- phone normalization (MUST match the web client's copy) ----
 function normalizePhone(raw) {
@@ -131,10 +241,23 @@ const wss = new WebSocket.Server({ server: httpServer });
 // canonical id -> { ws, id (canonical), displayId (as typed), name }
 const users = new Map();
 
+// Last-seen timestamps for EVERY known user (online or not):
+// canonical id -> { name, lastSeen (epoch ms) }. Updated on register,
+// on any message, on heartbeat, and on disconnect.
+const lastSeen = new Map();
+
+// FCM device tokens for waking locked phones:
+// canonical id -> token string. Re-registered by the app on each launch.
+const deviceTokens = new Map();
+
 // Pending call invites for users who are offline when the call is placed.
 // Delivered when they register again — this is what lets a call accepted
 // on the lock screen (native UI) reach the web client after it restarts.
 const pendingInvites = new Map(); // canonical targetId -> [msg, ...]
+
+// Pending TEXT messages for offline users — same pattern as invites:
+// stored (last 50 per target) and delivered on register.
+const pendingMessages = new Map(); // canonical targetId -> [msg, ...]
 
 function send(ws, obj) {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
@@ -151,7 +274,7 @@ function findUser(raw) {
 }
 
 function broadcastUsers() {
-  const list = [...users.values()].map(u => ({ id: u.id, name: u.name }));
+  const list = [...users.values()].map(u => ({ id: u.id, name: u.name, lastSeen: lastSeen.get(u.id)?.lastSeen || Date.now() }));
   for (const u of users.values()) send(u.ws, { type: 'users', users: list });
 }
 
@@ -162,7 +285,24 @@ wss.on('connection', (ws) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return send(ws, { type: 'error', message: 'Bad JSON' }); }
 
+    // Any message from a registered user refreshes their last-seen time.
+    if (myId && lastSeen.has(myId)) lastSeen.get(myId).lastSeen = Date.now();
+
     switch (msg.type) {
+      case 'heartbeat':
+        // Keep-alive from the app (every ~30s): refreshes last-seen and
+        // proves the socket is still alive. No reply needed.
+        break;
+      case 'register-token': {
+        // The app's Firebase device token — used to wake this phone for
+        // an incoming call when it is offline / the app is not open.
+        const token = String(msg.token || '').trim();
+        if (myId && token) {
+          deviceTokens.set(myId, token);
+          console.log(`[fcm] token registered for ${myId}`);
+        }
+        break;
+      }
       case 'register': {
         // id: phone number in ANY format; stored canonical so every
         // spelling of the same number reaches the same user.
@@ -174,45 +314,101 @@ wss.on('connection', (ws) => {
         }
         myId = id;
         users.set(id, { ws, id, name });
+        lastSeen.set(id, { name, lastSeen: Date.now() });
         console.log(`[register] ${name} (${id})`);
-        send(ws, { type: 'registered', id, name, online: [...users.values()].map(u => ({ id: u.id, name: u.name })) });
+        send(ws, { type: 'registered', id, name, online: [...users.values()].map(u => ({ id: u.id, name: u.name, lastSeen: lastSeen.get(u.id)?.lastSeen || Date.now() })) });
         // Deliver any call invites that arrived while this user was offline.
         const queued = pendingInvites.get(id) || [];
         pendingInvites.delete(id);
         queued.forEach(m => send(ws, m));
         if (queued.length) console.log(`[register] delivered ${queued.length} queued invite(s) to ${id}`);
+        // Deliver any text messages that arrived while this user was offline.
+        const queuedMsgs = pendingMessages.get(id) || [];
+        pendingMessages.delete(id);
+        queuedMsgs.forEach(m => send(ws, m));
+        if (queuedMsgs.length) console.log(`[register] delivered ${queuedMsgs.length} queued message(s) to ${id}`);
         broadcastUsers();
         for (const u of users.values()) if (u.id !== id) send(u.ws, { type: 'user-joined', user: { id, name } });
         break;
       }
       case 'list-users':
-        send(ws, { type: 'users', users: [...users.values()].map(u => ({ id: u.id, name: u.name })) });
+        send(ws, { type: 'users', users: [...users.values()].map(u => ({ id: u.id, name: u.name, lastSeen: lastSeen.get(u.id)?.lastSeen || Date.now() })) });
         break;
       case 'lookup-user': {
         // Add-contact by phone number alone: return the registered name.
+        // Online users first; if offline, fall back to the last-seen
+        // record (they registered before, so their name is known even
+        // while their phone is off).
         const q = normalizePhone(msg.phone);
         const u = findUser(msg.phone);
+        let name, id, online = false, seen;
+        if (u) {
+          id = u.id; name = u.name; online = true;
+          seen = lastSeen.get(u.id);
+        } else {
+          const cands = [...lastSeen.entries()].filter(([k]) => phonesMatch(k, q));
+          if (cands.length === 1) {
+            [id, seen] = cands[0];
+            name = seen.name;
+          }
+        }
         send(ws, {
           type: 'lookup-result',
           phone: q,
-          found: !!u,
-          id: u ? u.id : undefined,
-          name: u ? u.name : undefined,
-          online: !!u,
+          found: !!name,
+          id,
+          name,
+          online,
+          lastSeen: seen ? seen.lastSeen : undefined,
         });
         break;
       }
       case 'call-invite': {
         // Queue the invite if the target is offline — delivered on register.
+        // Also wake the target's phone with an FCM push if we have its
+        // device token (phone locked / app not open).
         const target = findUser(msg.to);
         if (!target) {
           const key = normalizePhone(msg.to);
           const list = pendingInvites.get(key) || [];
           list.push({ ...msg, from: myId || msg.from });
           pendingInvites.set(key, list.slice(-5)); // keep last 5
+          const token = deviceTokens.get(key);
+          if (token) {
+            sendFcmPush(token, {
+              type: 'call-invite', callId: msg.callId, kind: msg.kind || 'video',
+              caller: myId || msg.from, callerName: msg.fromName || myId || '',
+            });
+          }
           return send(ws, { type: 'invite-queued', callId: msg.callId, to: msg.to });
         }
         send(target.ws, { ...msg, from: myId || msg.from });
+        break;
+      }
+      case 'chat-message': {
+        // Text message between family contacts (Messenger-style chat box).
+        // Live when the target is online; stored + delivered on register
+        // when offline (same pattern as call invites).
+        const text = String(msg.text || '').trim().slice(0, 2000);
+        if (!text) return send(ws, { type: 'error', message: 'Empty message' });
+        const out = {
+          type: 'chat-message',
+          from: myId || msg.from,
+          fromName: msg.fromName || myId || '',
+          text,
+          msgId: msg.msgId || ('m' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)),
+          ts: msg.ts || Date.now(),
+        };
+        const target = findUser(msg.to);
+        if (!target) {
+          const key = normalizePhone(msg.to);
+          const list = pendingMessages.get(key) || [];
+          list.push(out);
+          pendingMessages.set(key, list.slice(-50)); // keep last 50
+          return send(ws, { type: 'chat-queued', msgId: out.msgId, to: msg.to });
+        }
+        send(target.ws, out);
+        send(ws, { type: 'chat-sent', msgId: out.msgId, to: msg.to });
         break;
       }
       case 'call-accept':
@@ -237,6 +433,9 @@ wss.on('connection', (ws) => {
     if (myId && users.get(myId)?.ws === ws) {
       const { name } = users.get(myId);
       users.delete(myId);
+      // Last-seen = the moment they disconnected (kept in the map so
+      // the contacts list can still show "آخر ظهور …").
+      if (lastSeen.has(myId)) lastSeen.get(myId).lastSeen = Date.now();
       console.log(`[leave] ${name} (${myId})`);
       broadcastUsers();
       for (const u of users.values()) send(u.ws, { type: 'user-left', user: { id: myId, name } });
