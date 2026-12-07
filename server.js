@@ -19,6 +19,23 @@
  *      pile up. The client auto-reconnects, so a live user is not
  *      harmed by this.
  *
+ * v5 changes (2026-12-07 — TalkTalk v1.2.5, locked-phone calls):
+ *   1. FCM TOKEN LOOKUP IS SUFFIX-AWARE: the token is stored under the
+ *      canonical id from register, but the caller may dial a shorter
+ *      spelling (95272966 vs +96895272966) — an exact-only lookup
+ *      missed the push and the locked phone never rang. findToken()
+ *      mirrors findUser()'s unique-suffix rule.
+ *   2. `invite-queued` now says whether the callee's phone was woken
+ *      with an FCM push (fcmSent), so the caller can keep ringing
+ *      instead of giving up with "offline".
+ *   3. `call-end` drops any queued invite for that callId, so a call
+ *      the caller already abandoned can never ring (or connect) later
+ *      — the "line opened by itself" fix, server side.
+ *   4. QUEUED INVITES/MESSAGES DELIVER BY ANY SPELLING: takePending()
+ *      suffix-matches pending queue keys on register — an invite dialed
+ *      as '95272966' now reaches a phone registered as '96895272966'
+ *      (before this, the exact-only lookup silently dropped it).
+ *
  * v3 changes (2026-12-07 — Messenger-style UI, v1.2):
  *   1. `chat-message`: text-message relay between family contacts.
  *      { type:"chat-message", to, text, msgId, ts, fromName }
@@ -303,6 +320,32 @@ function findUser(raw) {
   return cands.length === 1 ? cands[0] : null;
 }
 
+// Take all pending items queued under ANY spelling of this number
+// (v1.2.5): a caller may dial a short spelling ('95272966') while the
+// phone registered as '96895272966' — the queue key is the dialed
+// spelling, so an exact-only lookup on register silently dropped the
+// queued invite/message and the call never arrived. Suffix-match the
+// keys the same way findUser/findToken do.
+function takePending(map, id) {
+  const out = [];
+  for (const [key, list] of [...map.entries()]) {
+    if (phonesMatch(key, id)) { out.push(...list); map.delete(key); }
+  }
+  return out;
+}
+
+// FCM token by ANY spelling of the number (same suffix rule as
+// findUser): the token is stored under the canonical id from register,
+// but the caller may dial a shorter spelling — an exact-only lookup
+// missed the push and the locked phone never rang (v1.2.5).
+function findToken(raw) {
+  const canon = normalizePhone(raw);
+  if (!canon) return null;
+  if (deviceTokens.has(canon)) return deviceTokens.get(canon);
+  const cands = [...deviceTokens.entries()].filter(([k]) => phonesMatch(k, canon));
+  return cands.length === 1 ? cands[0][1] : null;
+}
+
 function broadcastUsers() {
   const list = [...users.values()].map(u => ({ id: u.id, name: u.name, lastSeen: lastSeen.get(u.id)?.lastSeen || Date.now() }));
   for (const u of users.values()) send(u.ws, { type: 'users', users: list });
@@ -368,13 +411,14 @@ wss.on('connection', (ws) => {
         console.log(`[register] ${name} (${id})`);
         send(ws, { type: 'registered', id, name, online: [...users.values()].map(u => ({ id: u.id, name: u.name, lastSeen: lastSeen.get(u.id)?.lastSeen || Date.now() })) });
         // Deliver any call invites that arrived while this user was offline.
-        const queued = pendingInvites.get(id) || [];
-        pendingInvites.delete(id);
+        // v1.2.5: takePending matches ANY spelling of the number, so an
+        // invite dialed as '95272966' still reaches a phone registered
+        // as '96895272966'.
+        const queued = takePending(pendingInvites, id);
         queued.forEach(m => send(ws, m));
         if (queued.length) console.log(`[register] delivered ${queued.length} queued invite(s) to ${id}`);
         // Deliver any text messages that arrived while this user was offline.
-        const queuedMsgs = pendingMessages.get(id) || [];
-        pendingMessages.delete(id);
+        const queuedMsgs = takePending(pendingMessages, id);
         queuedMsgs.forEach(m => send(ws, m));
         if (queuedMsgs.length) console.log(`[register] delivered ${queuedMsgs.length} queued message(s) to ${id}`);
         broadcastUsers();
@@ -416,21 +460,25 @@ wss.on('connection', (ws) => {
       case 'call-invite': {
         // Queue the invite if the target is offline — delivered on register.
         // Also wake the target's phone with an FCM push if we have its
-        // device token (phone locked / app not open).
+        // device token (phone locked / app not open). Tell the caller
+        // whether a push went out (fcmSent), so the caller can keep
+        // ringing instead of giving up with "offline" (v1.2.5).
         const target = findUser(msg.to);
         if (!target) {
           const key = normalizePhone(msg.to);
           const list = pendingInvites.get(key) || [];
           list.push({ ...msg, from: myId || msg.from });
           pendingInvites.set(key, list.slice(-5)); // keep last 5
-          const token = deviceTokens.get(key);
+          const token = findToken(msg.to); // suffix-aware (v1.2.5)
           if (token) {
             sendFcmPush(token, {
               type: 'call-invite', callId: msg.callId, kind: msg.kind || 'video',
               caller: myId || msg.from, callerName: msg.fromName || myId || '',
-            });
+            }).then(sent => send(ws, { type: 'invite-queued', callId: msg.callId, to: msg.to, fcmSent: !!sent }));
+          } else {
+            send(ws, { type: 'invite-queued', callId: msg.callId, to: msg.to, fcmSent: false });
           }
-          return send(ws, { type: 'invite-queued', callId: msg.callId, to: msg.to });
+          break;
         }
         send(target.ws, { ...msg, from: myId || msg.from });
         break;
@@ -463,7 +511,6 @@ wss.on('connection', (ws) => {
       }
       case 'call-accept':
       case 'call-decline':
-      case 'call-end':
       case 'peer-join':
       case 'offer':
       case 'answer':
@@ -471,6 +518,22 @@ wss.on('connection', (ws) => {
         // Forward to the target peer, untouched (SDP/ICE are opaque here).
         const target = findUser(msg.to);
         if (!target) return send(ws, { type: 'error', message: `User ${msg.to} is offline` });
+        send(target.ws, { ...msg, from: myId || msg.from });
+        break;
+      }
+      case 'call-end': {
+        // The caller gave up (e.g. no answer within the ring timeout):
+        // drop any queued invite for this callId, so a call that no
+        // longer exists can never ring — or connect — later ("the line
+        // opened by itself", v1.2.5). Then forward to the target if
+        // online; if offline there is nothing to clean up.
+        for (const [key, list] of pendingInvites) {
+          const kept = list.filter(m => m.callId !== msg.callId);
+          if (kept.length) pendingInvites.set(key, kept);
+          else pendingInvites.delete(key);
+        }
+        const target = findUser(msg.to);
+        if (!target) break; // offline already — nothing to tell
         send(target.ws, { ...msg, from: myId || msg.from });
         break;
       }
