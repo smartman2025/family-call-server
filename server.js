@@ -43,7 +43,7 @@ const path = require('path');
 const WebSocket = require('ws');
 
 const PORT = Number(process.env.PORT || 3000);
-const WEB_DIR = path.join(__dirname, '..', 'web');
+const WEB_DIR = path.join(__dirname,'web');
 
 // ---- tiny static file server for the web client (no build step) ----
 const MIME = {
