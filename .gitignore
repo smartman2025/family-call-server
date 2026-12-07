@@ -1,0 +1,5 @@
+# TalkTalk — never commit the server's runtime state file to the public repo.
+# server-state.json holds FCM device tokens + queued invites/messages and
+# is created by the server at runtime (v1.2.11). It must stay on the
+# server's disk only — never upload it to GitHub.
+server-state.json

@@ -36,6 +36,32 @@
  *      as '95272966' now reaches a phone registered as '96895272966'
  *      (before this, the exact-only lookup silently dropped it).
  *
+ * v6 changes (2026-12-07 — TalkTalk v1.2.11, locked-phone diagnosis):
+ *   Three stacked breaks, all proven on Mohamed's phones 20:47 +04:
+ *   1. TOKENS + QUEUES WERE MEMORY-ONLY: every Render deploy and every
+ *      free-tier sleep wiped deviceTokens / pendingInvites /
+ *      pendingMessages. After the 20:39 deploy neither phone had a
+ *      token, so a locked phone could not be woken at all. Now the
+ *      three maps are written to server-state.json on every change
+ *      (debounced) and reloaded on boot, and flushed synchronously on
+ *      SIGTERM/SIGINT. The file holds FCM device tokens — NEVER commit
+ *      it to the public repo (see .gitignore). Honest caveat: Render's
+ *      free tier uses an ephemeral filesystem, so a fresh deploy from
+ *      git still starts with an empty file; the durable guarantee is
+ *      the CLIENT re-registering its token on every wake/reconnect
+ *      (app.js v1.2.11) — the disk file covers process restarts inside
+ *      one deploy and narrows the token-less window to seconds.
+ *   2. ZOMBIE SOCKETS: a locked phone's WebView pauses (no heartbeat),
+ *      but the server still listed it online for up to 90s and sent
+ *      call-invites / chat live into the paused WebView — lost forever,
+ *      no ack, no queue, no FCM. Now a user is treated as unreachable
+ *      (queue + FCM) if silent for > 45s even though the socket is
+ *      still open, and the users list only shows reachable users.
+ *   3. CHAT HAD NO WAKE PATH: sendFcmPush was only called for
+ *      call-invites. An offline/zombie chat target now also gets a
+ *      data-only push ({type:'chat-message'}) and the Android service
+ *      posts a normal notification for it.
+ *
  * v3 changes (2026-12-07 — Messenger-style UI, v1.2):
  *   1. `chat-message`: text-message relay between family contacts.
  *      { type:"chat-message", to, text, msgId, ts, fromName }
@@ -117,6 +143,46 @@ const WEB_DIR = fs.existsSync(path.join(__dirname, 'web'))
   : path.join(__dirname, '..', 'web');
 // version.json lives next to server.js in the repo (repo root).
 const VERSION_FILE = path.join(__dirname, 'version.json');
+
+// ---- durable state (v1.2.11) — deviceTokens + queues survive restarts ----
+// The three maps below used to live only in memory: every Render deploy
+// and every free-tier sleep wiped them, so after a deploy no phone had
+// an FCM token and a locked phone could not be woken at all. Now every
+// change is written (debounced 200ms) to server-state.json next to
+// server.js and reloaded on boot; SIGTERM/SIGINT flush synchronously
+// (Render kills the process on deploy/sleep, so a trailing write would
+// otherwise be lost). A missing or corrupt file starts empty — never
+// crash the boot for it. The file holds FCM device tokens: NEVER commit
+// it to the public repo (see .gitignore) and never upload it to GitHub.
+const STATE_FILE = path.join(__dirname, 'server-state.json');
+let _stateSaveTimer = null;
+function saveStateNow() {
+  try {
+    fs.writeFileSync(STATE_FILE, JSON.stringify({
+      deviceTokens: [...deviceTokens.entries()],
+      pendingInvites: [...pendingInvites.entries()],
+      pendingMessages: [...pendingMessages.entries()],
+    }));
+  } catch (e) { console.log('[state] save failed:', e.message); }
+}
+function saveState() {
+  // Debounce: register storms after a deploy can mutate the maps many
+  // times in one burst — a single trailing write is enough.
+  if (_stateSaveTimer) return;
+  _stateSaveTimer = setTimeout(() => { _stateSaveTimer = null; saveStateNow(); }, 200);
+}
+function loadState() {
+  try {
+    if (!fs.existsSync(STATE_FILE)) return;
+    const s = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    if (Array.isArray(s.deviceTokens)) s.deviceTokens.forEach(([k, v]) => { if (k && v) deviceTokens.set(k, v); });
+    if (Array.isArray(s.pendingInvites)) s.pendingInvites.forEach(([k, v]) => { if (k && Array.isArray(v)) pendingInvites.set(k, v); });
+    if (Array.isArray(s.pendingMessages)) s.pendingMessages.forEach(([k, v]) => { if (k && Array.isArray(v)) pendingMessages.set(k, v); });
+    console.log(`[state] loaded ${deviceTokens.size} token(s), ${pendingInvites.size} queued invite key(s), ${pendingMessages.size} queued message key(s)`);
+  } catch (e) { console.log('[state] load failed (starting empty):', e.message); }
+}
+process.on('SIGTERM', () => { saveStateNow(); process.exit(0); });
+process.on('SIGINT', () => { saveStateNow(); process.exit(0); });
 
 // ---- FCM push (wake a locked phone / closed app for an incoming call) ----
 // Service-account key from env (NEVER committed):
@@ -306,6 +372,9 @@ const pendingInvites = new Map(); // canonical targetId -> [msg, ...]
 // stored (last 50 per target) and delivered on register.
 const pendingMessages = new Map(); // canonical targetId -> [msg, ...]
 
+// Reload tokens + queues saved by a previous process (v1.2.11).
+loadState();
+
 function send(ws, obj) {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
 }
@@ -346,8 +415,32 @@ function findToken(raw) {
   return cands.length === 1 ? cands[0][1] : null;
 }
 
+// ---- zombie-socket detection (v1.2.11) ----
+// A locked phone's WebView pauses: JS timers stop, heartbeats stop —
+// but the TCP socket stays open, so the server kept listing the phone
+// online and forwarding call-invites / chat live into a paused WebView,
+// where they were lost forever (no ack, no queue, no FCM). A user is
+// only reachable if the socket is open AND it has spoken recently.
+// Heartbeats come every 30s, so 45s leaves margin for jitter; a call
+// placed within ~15s of the phone locking can still slip through live
+// (documented residual window — the client's 45s no-answer timer then
+// ends it cleanly with "لم يرد" instead of ringing forever).
+// ZOMBIE_SILENCE_MS is env-overridable so the tests can use a short
+// window (ZOMBIE_SILENCE_MS=3000) instead of waiting 45s.
+const ZOMBIE_SILENCE_MS = Number(process.env.ZOMBIE_SILENCE_MS || 45000);
+function isReachable(u) {
+  return !!u && (Date.now() - (u.lastBeat || 0) <= ZOMBIE_SILENCE_MS);
+}
+// Presence list: only reachable users show as online — a zombie must
+// never be displayed as "متصل الآن" while nothing can reach it.
+function visibleUsers() {
+  return [...users.values()]
+    .filter(isReachable)
+    .map(u => ({ id: u.id, name: u.name, lastSeen: lastSeen.get(u.id)?.lastSeen || Date.now() }));
+}
+
 function broadcastUsers() {
-  const list = [...users.values()].map(u => ({ id: u.id, name: u.name, lastSeen: lastSeen.get(u.id)?.lastSeen || Date.now() }));
+  const list = visibleUsers();
   for (const u of users.values()) send(u.ws, { type: 'users', users: list });
 }
 
@@ -374,6 +467,7 @@ wss.on('connection', (ws) => {
         const token = String(msg.token || '').trim();
         if (myId && token) {
           deviceTokens.set(myId, token);
+          saveState(); // v1.2.11: survive restarts/deploys
           console.log(`[fcm] token registered for ${myId}`);
         }
         break;
@@ -409,7 +503,7 @@ wss.on('connection', (ws) => {
         users.set(id, { ws, id, name, lastBeat: Date.now() });
         lastSeen.set(id, { name, lastSeen: Date.now() });
         console.log(`[register] ${name} (${id})`);
-        send(ws, { type: 'registered', id, name, online: [...users.values()].map(u => ({ id: u.id, name: u.name, lastSeen: lastSeen.get(u.id)?.lastSeen || Date.now() })) });
+        send(ws, { type: 'registered', id, name, online: visibleUsers() });
         // Deliver any call invites that arrived while this user was offline.
         // v1.2.5: takePending matches ANY spelling of the number, so an
         // invite dialed as '95272966' still reaches a phone registered
@@ -421,12 +515,13 @@ wss.on('connection', (ws) => {
         const queuedMsgs = takePending(pendingMessages, id);
         queuedMsgs.forEach(m => send(ws, m));
         if (queuedMsgs.length) console.log(`[register] delivered ${queuedMsgs.length} queued message(s) to ${id}`);
+        if (queued.length || queuedMsgs.length) saveState(); // v1.2.11: queues changed
         broadcastUsers();
         for (const u of users.values()) if (u.id !== id) send(u.ws, { type: 'user-joined', user: { id, name } });
         break;
       }
       case 'list-users':
-        send(ws, { type: 'users', users: [...users.values()].map(u => ({ id: u.id, name: u.name, lastSeen: lastSeen.get(u.id)?.lastSeen || Date.now() })) });
+        send(ws, { type: 'users', users: visibleUsers() });
         break;
       case 'lookup-user': {
         // Add-contact by phone number alone: return the registered name.
@@ -463,12 +558,17 @@ wss.on('connection', (ws) => {
         // device token (phone locked / app not open). Tell the caller
         // whether a push went out (fcmSent), so the caller can keep
         // ringing instead of giving up with "offline" (v1.2.5).
+        // v1.2.11 — ZOMBIE: an open socket that has been silent > 45s is
+        // a locked phone whose WebView is paused; a live send into it
+        // would be lost forever, so treat it exactly like offline
+        // (queue + FCM) instead of forwarding live.
         const target = findUser(msg.to);
-        if (!target) {
+        if (!isReachable(target)) {
           const key = normalizePhone(msg.to);
           const list = pendingInvites.get(key) || [];
           list.push({ ...msg, from: myId || msg.from });
           pendingInvites.set(key, list.slice(-5)); // keep last 5
+          saveState();
           const token = findToken(msg.to); // suffix-aware (v1.2.5)
           if (token) {
             sendFcmPush(token, {
@@ -476,6 +576,7 @@ wss.on('connection', (ws) => {
               caller: myId || msg.from, callerName: msg.fromName || myId || '',
             }).then(sent => send(ws, { type: 'invite-queued', callId: msg.callId, to: msg.to, fcmSent: !!sent }));
           } else {
+            console.log(`[fcm] no token for ${msg.to} — call push skipped`);
             send(ws, { type: 'invite-queued', callId: msg.callId, to: msg.to, fcmSent: false });
           }
           break;
@@ -498,11 +599,27 @@ wss.on('connection', (ws) => {
           ts: msg.ts || Date.now(),
         };
         const target = findUser(msg.to);
-        if (!target) {
+        // v1.2.11 — ZOMBIE + CHAT WAKE: a silent > 45s socket is a locked
+        // phone; a live send into it would be lost. Queue it AND wake
+        // the phone with a data-only chat push (the Android service
+        // posts a normal notification for it) — chat used to have no
+        // wake path at all, so a message to a locked phone could never
+        // arrive until the phone was unlocked and the app reopened.
+        if (!isReachable(target)) {
           const key = normalizePhone(msg.to);
           const list = pendingMessages.get(key) || [];
           list.push(out);
           pendingMessages.set(key, list.slice(-50)); // keep last 50
+          saveState();
+          const token = findToken(msg.to);
+          if (token) {
+            sendFcmPush(token, {
+              type: 'chat-message', from: out.from, fromName: out.fromName,
+              text: out.text, msgId: out.msgId,
+            }).catch(() => {});
+          } else {
+            console.log(`[fcm] no token for ${msg.to} — chat push skipped`);
+          }
           return send(ws, { type: 'chat-queued', msgId: out.msgId, to: msg.to });
         }
         send(target.ws, out);
@@ -532,6 +649,7 @@ wss.on('connection', (ws) => {
           if (kept.length) pendingInvites.set(key, kept);
           else pendingInvites.delete(key);
         }
+        saveState(); // v1.2.11: queue changed
         const target = findUser(msg.to);
         if (!target) break; // offline already — nothing to tell
         send(target.ws, { ...msg, from: myId || msg.from });
