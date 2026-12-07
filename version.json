@@ -1,1 +1,1 @@
-{"apkUrl":"https://github.com/smartman2025/family-call-server/raw/main/family-call-app-v1.apk","notes":"جرس الاتصال: المتصل يسمع جرس انتظار والمستقبل يسمع رنين الهاتف مع الاهتزاز، وحذف جهة الاتصال بالضغطة الطويلة بدون زر X.","versionCode":5,"versionName":"1.2.2"}
+{"apkUrl":"https://github.com/smartman2025/family-call-server/raw/main/family-call-app-v1.apk","notes":"تسجيل الدخول يستولي على الجلسة القديمة بدل رسالة (already online)، زر التحديث يعرض كل خطوة ويعيد المحاولة لو السيرفر نايم، وزر تحديث على شاشة الدخول أيضًا.","versionCode":6,"versionName":"1.2.3"}

@@ -1,10 +1,23 @@
 /**
- * Call App — Signaling Server (v3)
+ * Call App — Signaling Server (v4)
  * =================================
  * Free, open-source WebRTC signaling (the same approach Google Meet uses):
  * this server only forwards SDP offers/answers and ICE candidates between
  * peers. It NEVER sees or relays audio/video — media flows peer-to-peer
  * (DTLS-SRTP encrypted) once the handshake is done.
+ *
+ * v4 changes (2026-12-07 — v1.2.3):
+ *   1. LAST LOGIN WINS: registering an id that is already online no
+ *      longer fails with "This id is already online on another device".
+ *      The old socket is told ({ type:"logged-in-elsewhere" }) and
+ *      disconnected, and the new registration is accepted. A user must
+ *      NEVER be locked out of his own number by a stale session (a
+ *      phone whose app was killed/uninstalled never sends a close
+ *      frame, so the old session used to block re-login forever).
+ *   2. HEARTBEAT TIMEOUT: the app sends a heartbeat every 30s; any
+ *      socket silent for > 90s is dropped, so dead sessions cannot
+ *      pile up. The client auto-reconnects, so a live user is not
+ *      harmed by this.
  *
  * v3 changes (2026-12-07 — Messenger-style UI, v1.2):
  *   1. `chat-message`: text-message relay between family contacts.
@@ -63,6 +76,7 @@
  *     { type: "chat-sent" | "chat-queued", msgId, to }
  *     { type: "invite-queued", callId, to }             // target offline
  *     { type: "call-invite" | "call-accept" | ... }      // forwarded
+ *     { type: "logged-in-elsewhere" }                    // this number just logged in elsewhere; stop reconnecting
  *     { type: "error", message }
  *
  * Run:  npm install && node server.js        (PORT env var, default 3000)
@@ -238,8 +252,24 @@ const httpServer = http.createServer((req, res) => {
 // ---- WebSocket signaling ----
 const wss = new WebSocket.Server({ server: httpServer });
 
-// canonical id -> { ws, id (canonical), displayId (as typed), name }
+// canonical id -> { ws, id (canonical), displayId (as typed), name, lastBeat }
 const users = new Map();
+
+// Heartbeat timeout (v4): a phone whose app was killed or uninstalled
+// never sends a close frame, so its socket can sit half-open on the
+// server forever and block the owner from logging in again. The app
+// sends a heartbeat every 30s; any socket silent for > 90s is dropped.
+const HEARTBEAT_TIMEOUT_MS = 90000;
+const _hbTimer = setInterval(() => {
+  const now = Date.now();
+  for (const u of [...users.values()]) {
+    if (now - (u.lastBeat || 0) > HEARTBEAT_TIMEOUT_MS) {
+      console.log(`[heartbeat-timeout] dropping silent socket for ${u.name} (${u.id})`);
+      try { u.ws.close(4001, 'heartbeat timeout'); } catch (e) {}
+    }
+  }
+}, 30000);
+if (_hbTimer.unref) _hbTimer.unref();
 
 // Last-seen timestamps for EVERY known user (online or not):
 // canonical id -> { name, lastSeen (epoch ms) }. Updated on register,
@@ -285,8 +315,10 @@ wss.on('connection', (ws) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return send(ws, { type: 'error', message: 'Bad JSON' }); }
 
-    // Any message from a registered user refreshes their last-seen time.
+    // Any message from a registered user refreshes their last-seen time
+    // and proves the socket is alive (heartbeat timeout, v4).
     if (myId && lastSeen.has(myId)) lastSeen.get(myId).lastSeen = Date.now();
+    if (myId && users.has(myId)) users.get(myId).lastBeat = Date.now();
 
     switch (msg.type) {
       case 'heartbeat':
@@ -309,11 +341,29 @@ wss.on('connection', (ws) => {
         const id = normalizePhone(msg.id);
         const name = String(msg.name || '').trim() || id;
         if (!id) return send(ws, { type: 'error', message: 'register needs an id' });
-        if (users.has(id) && users.get(id).ws !== ws) {
-          return send(ws, { type: 'error', message: 'This id is already online on another device' });
+        // LAST LOGIN WINS (v4): if this id is already online on another
+        // socket (stale session — app killed/uninstalled without a close
+        // frame, or the same number on the other phone), the old session
+        // is told first, then disconnected. A user must NEVER be locked
+        // out of his own number by a dead session.
+        // Same number, different spelling (95272966 vs +96895272966):
+        // take over the UNIQUE suffix match too, so two spellings of
+        // one number can never both sit online and make lookups
+        // ambiguous (findUser treats ambiguous suffix matches as "not
+        // found", which would break calls to that number).
+        let prev = users.get(id);
+        if (!prev) {
+          const cands = [...users.values()].filter(u => u.ws !== ws && phonesMatch(u.id, id));
+          if (cands.length === 1) prev = cands[0];
+        }
+        if (prev && prev.ws !== ws) {
+          console.log(`[register] ${name} (${id}) takes over from previous session (${prev.id})`);
+          try { send(prev.ws, { type: 'logged-in-elsewhere' }); } catch (e) {}
+          if (prev.id !== id) users.delete(prev.id); // drop the stale spelling now; its close handler finds nothing left to clean
+          try { prev.ws.close(4000, 'logged in elsewhere'); } catch (e) {}
         }
         myId = id;
-        users.set(id, { ws, id, name });
+        users.set(id, { ws, id, name, lastBeat: Date.now() });
         lastSeen.set(id, { name, lastSeen: Date.now() });
         console.log(`[register] ${name} (${id})`);
         send(ws, { type: 'registered', id, name, online: [...users.values()].map(u => ({ id: u.id, name: u.name, lastSeen: lastSeen.get(u.id)?.lastSeen || Date.now() })) });
