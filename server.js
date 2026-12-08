@@ -642,7 +642,14 @@ wss.on('connection', (ws) => {
         // v1.2.5: takePending matches ANY spelling of the number, so an
         // invite dialed as '95272966' still reaches a phone registered
         // as '96895272966'.
-        const queued = takePending(pendingInvites, id);
+        // v1.2.19: an invite older than 2 minutes is a call that no
+        // longer exists (the caller gave up at 45s). Never ring for it —
+        // this is the "the line opened by itself" class of bug. The
+        // caller's call-end normally wipes the queue; this catches the
+        // case where the caller died before giving up.
+        const INVITE_TTL_MS = 120000;
+        const now = Date.now();
+        const queued = takePending(pendingInvites, id).filter(m => !m.queuedAt || (now - m.queuedAt) < INVITE_TTL_MS);
         queued.forEach(m => send(ws, m));
         if (queued.length) console.log(`[register] delivered ${queued.length} queued invite(s) to ${id}`);
         // Deliver any text messages that arrived while this user was offline.
@@ -665,7 +672,8 @@ wss.on('connection', (ws) => {
         const u = findUser(msg.phone);
         let name, id, online = false, seen;
         if (u) {
-          id = u.id; name = u.name; online = true;
+          id = u.id; name = u.name;
+          online = isReachable(u); // v1.2.19: a zombie socket is NOT online
           seen = lastSeen.get(u.id);
         } else {
           const cands = [...lastSeen.entries()].filter(([k]) => phonesMatch(k, q));
@@ -699,7 +707,7 @@ wss.on('connection', (ws) => {
         if (!isReachable(target)) {
           const key = normalizePhone(msg.to);
           const list = pendingInvites.get(key) || [];
-          list.push({ ...msg, from: myId || msg.from });
+          list.push({ ...msg, from: myId || msg.from, queuedAt: Date.now() }); // v1.2.19: stamped so a stale invite can never ring later
           pendingInvites.set(key, list.slice(-5)); // keep last 5
           saveState();
           const token = findToken(msg.to); // suffix-aware (v1.2.5)
@@ -784,6 +792,13 @@ wss.on('connection', (ws) => {
         // Forward to the target peer, untouched (SDP/ICE are opaque here).
         const target = findUser(msg.to);
         if (!target) return send(ws, { type: 'error', message: `User ${msg.to} is offline` });
+        // v1.2.19: an accept/decline written into a ZOMBIE socket (locked
+        // phone, paused WebView) is lost forever and the other side just
+        // waits out the 45s no-answer timer. Tell the sender instead, so
+        // the callee learns their answer never reached the caller.
+        if ((msg.type === 'call-accept' || msg.type === 'call-decline') && !isReachable(target)) {
+          return send(ws, { type: 'error', message: 'تعذّر توصيل الرد — الطرف الآخر غير متصل حاليًا، حاول تاني.' });
+        }
         send(target.ws, { ...msg, from: myId || msg.from });
         break;
       }
